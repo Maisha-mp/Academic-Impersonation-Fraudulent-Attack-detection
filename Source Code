@@ -1,1 +1,827 @@
+"""
+ACADEMIC IMPERSONATION FRAUD DETECTION - FINAL EVALUATION
 
+Inputs
+  Scholarship and internship: text column 'removed placeholders'
+  Journals: 'name', 'DOAJ', 'Scopus Indexed'
+
+Protocol
+  1. Each dataset is split once: DEVELOPMENT (80%) and HELD-OUT (20%).
+  2. Every model and feature combination is compared with 10-fold stratified
+     cross-validation inside the DEVELOPMENT set.
+  3. The headline is chosen by cross-validated accuracy only.
+  4. The HELD-OUT set is used once per combination, for the final numbers.
+     It is never used to choose the headline.
+  5. Augmented scholarship posts are used for training only, never for testing.
+  6. Paired comparisons use identical folds (corrected resampled t-test,
+     Nadeau and Bengio 2003; Wilcoxon signed-rank test).
+
+Headline rules
+  Scholarship and internship: the grid cell with the highest CV accuracy.
+    If cells tie (within 1e-9 on the full-precision accuracy), the tie is resolved
+    by (a) no length flag first, then (b) the simpler model: LR, then RF, then NB.
+  Journals: the higher CV accuracy of LR and RF with title + listings. These are the
+    only eligible journal cells. Other journal cells are reported for comparison and
+    are not selected. Naive Bayes is excluded because its listing-only result is below
+    chance (section 2.4).
+
+Markers in the tables
+  [headline]           selected cell
+  [not selected]       reported for comparison, not eligible for the headline
+  [same as headline]   predictions identical to the headline on every test item
+  [predicts one class] the model output a single class for every test item
+
+Metrics
+  Accuracy (CV): mean ± SD across the 10 folds.
+  Precision, recall, F1, TP, TN, FP, FN (CV): pooled over all out-of-fold predictions.
+  Held-out: one model, one test set, all values from that single prediction.
+  F1 is on a 0-1 scale. Precision and recall are percentages.
+
+Run:  python evaluate_all.py
+"""
+import json
+import os
+import re
+import warnings
+
+import joblib
+import numpy as np
+import pandas as pd
+import sklearn
+from scipy import stats
+from scipy.stats import wilcoxon
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
+                             precision_score, recall_score)
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+warnings.filterwarnings("ignore")
+
+# ================================ SETTINGS ================================
+DATASET = "dataset defense.xlsx"          # keep this file in the same folder as this script
+SAVE_DIR = "models"
+SEED = 42
+SEEDS_TO_CHECK = [42, 7, 2026]
+N_SPLITS = 10
+HOLDOUT_FRACTION = 0.20
+ALPHA = 0.05
+TIE_TOL = 1e-9
+WIDTH = 124
+
+SHORT_TEXT_LIMIT = 195
+MATCH_TOLERANCE = 0.15
+MIN_MATCHED_PAIRS = 40
+GENRE_PATTERN = r"\b(?:scam|scammer|scammers|suspicious|legitimate|fraud)\b"
+
+LABEL_S = "Label (Legitimate 0/ Fraud 1)"
+LABEL_J = "Label (Legitimate 0/ Predatory 1)"
+POSITIVE_VALUES = {"1", "1.0", "yes", "y", "true", "indexed", "t"}
+MISSING_ISSN = {"", "N/A", "NA", "NAN", "NONE", "-", "NO ISSN"}
+
+MODELS = ["LR", "RF", "NB"]
+SCH_FEATURES = {"length only": ("len",),
+                "words only": ("text",),
+                "words + length": ("text", "len")}
+JRN_FEATURES = {"listings only": ("flags",),
+                "title only": ("text",),
+                "title + listings": ("text", "flags")}
+JRN_ELIGIBLE = [("LR", "title + listings"), ("RF", "title + listings")]
+
+PRETTY = {
+    "length__short": "short post (under 195 characters)",
+    "listings__doaj": "listed in DOAJ",
+    "listings__scopus": "listed in Scopus",
+    "issn__has_issn": "has an ISSN",
+}
+
+
+# ================================ PRINTING ================================
+def banner(text):
+    print()
+    print("=" * WIDTH)
+    print(text)
+    print("=" * WIDTH)
+
+
+def heading(text):
+    print()
+    print(text)
+    print("-" * WIDTH)
+
+
+def fmt_acc(m):
+    if m["acc_sd"] is None:
+        return f"{m['acc']:.2f}%"
+    return f"{m['acc']:.2f} ±{m['acc_sd']:.2f}"
+
+
+def metrics_table(rows, acc_label):
+    """rows: list of (name, metrics). The name already carries any marker."""
+    print(f"  {'Model | inputs':<60}{acc_label:>20}{'Precision':>12}{'Recall':>10}"
+          f"{'F1':>8}{'TP':>6}{'TN':>6}{'FP':>6}{'FN':>6}")
+    print("  " + "-" * (WIDTH - 2))
+    for name, m in rows:
+        print(f"  {name:<60}{fmt_acc(m):>20}{m['prec']:>11.2f}%{m['rec']:>9.2f}%"
+              f"{m['f1']:>8.4f}{m['tp']:>6}{m['tn']:>6}{m['fp']:>6}{m['fn']:>6}")
+
+
+def compact_table(rows, acc_label):
+    """Accuracy, precision, recall and F1 only. rows: list of (name, metrics)."""
+    print(f"  {'Model | feature set':<46}{acc_label:>22}{'Precision':>12}{'Recall':>10}{'F1':>8}")
+    print("  " + "-" * 98)
+    for name, m in rows:
+        if m["acc_sd"] is None:
+            acc = f"{m['acc']:.2f}%"
+        else:
+            acc = f"{m['acc']:.2f} ±{m['acc_sd']:.2f}%"
+        print(f"  {name:<46}{acc:>22}{m['prec']:>11.2f}%{m['rec']:>9.2f}%{m['f1']:>8.4f}")
+
+
+def print_paired(label, r):
+    print(f"  {label:<60}{r['mean']:>+8.2f} pts | folds won {r['won']:>2}, lost {r['lost']:>2} | "
+          f"t p = {r['p_t']:.4f} | Wilcoxon p = {r['p_w']:.4f}")
+
+
+def mark(m, is_head, selectable=True, head_m=None):
+    tags = []
+    if is_head:
+        tags.append("headline")
+    elif not selectable:
+        tags.append("not selected")
+    if head_m is not None and not is_head and np.array_equal(m["pred"], head_m["pred"]):
+        tags.append("same as headline")
+    if len(np.unique(m["pred"])) == 1:
+        tags.append("predicts one class")
+    return f"  [{'; '.join(tags)}]" if tags else ""
+
+
+def pretty(name):
+    return PRETTY.get(name, name.split("__", 1)[-1])
+
+
+def print_weights(pipe, model, pos_label, neg_label, top=8):
+    names = [pretty(n) for n in pipe.named_steps["features"].get_feature_names_out()]
+    clf = pipe.named_steps["clf"]
+    if model == "RF":
+        imp = clf.feature_importances_
+        order = np.argsort(imp)[::-1][:top]
+        print(f"    {'Input (most important first)':<50}{'Importance':>12}")
+        for i in order:
+            print(f"    {names[i]:<50}{imp[i]:>12.4f}")
+        return
+    if model == "LR":
+        w = clf.coef_[0]
+    else:
+        w = clf.feature_log_prob_[1] - clf.feature_log_prob_[0]
+    order = np.argsort(w)
+    if len(names) <= top:
+        print(f"    {'Input':<50}{'Weight':>10}  Direction")
+        for i in order[::-1]:
+            side = pos_label if w[i] > 0 else neg_label
+            print(f"    {names[i]:<50}{w[i]:>+10.3f}  toward {side}")
+        return
+    print(f"    {'Toward ' + pos_label:<50}{'Weight':>8}    {'Toward ' + neg_label:<50}{'Weight':>8}")
+    for p, q in zip(order[::-1][:top], order[:top]):
+        print(f"    {names[p]:<50}{w[p]:>+8.3f}    {names[q]:<50}{w[q]:>+8.3f}")
+
+
+# ================================ DATA ================================
+def to_flag(series):
+    s = series.fillna("").astype(str).str.strip().str.lower()
+    return s.isin(POSITIVE_VALUES).astype(int).to_numpy()
+
+
+def find_col(df, keyword):
+    hits = [c for c in df.columns if keyword in c.lower()]
+    if len(hits) != 1:
+        raise ValueError(f"Expected one column containing '{keyword}', found {hits}.")
+    return hits[0]
+
+
+def load_scholarship():
+    df = pd.read_excel(DATASET, sheet_name="scholarship + internship")
+    df.columns = df.columns.str.strip()
+    text = df["removed placeholders"].fillna("").astype(str)
+    S = pd.DataFrame({
+        "text": text.to_numpy(),
+        "short": (text.str.len() < SHORT_TEXT_LIMIT).astype(int).to_numpy(),
+        "sub": df["Sub-category"].astype(str).to_numpy(),
+    })
+    S["augmented"] = S["sub"].str.contains("Augmented").astype(int)
+    y = pd.to_numeric(df[LABEL_S], errors="raise").astype(int).to_numpy()
+    return S, y
+
+
+def load_journal():
+    df = pd.read_excel(DATASET, sheet_name="journals")
+    df.columns = df.columns.str.strip()
+    issn_cols = [c for c in df.columns if "issn" in c.lower()]
+    if not issn_cols:
+        raise ValueError("No ISSN column found. Columns: " + str(list(df.columns)))
+    issn_col = issn_cols[0]
+    raw = df[issn_col].fillna("").astype(str).str.strip()
+    title = df["name"].fillna("").astype(str).str.strip()
+    J = pd.DataFrame({
+        "title": title.to_numpy(),
+        "title_issn": (title + " " + raw).to_numpy(),
+        "doaj": to_flag(df[find_col(df, "doaj")]),
+        "scopus": to_flag(df[find_col(df, "scopus")]),
+        "has_issn": (~raw.str.upper().isin(MISSING_ISSN)).astype(int).to_numpy(),
+    })
+    y = pd.to_numeric(df[LABEL_J], errors="raise").astype(int).to_numpy()
+    return J, y, issn_col
+
+
+# ================================ PIPELINES ================================
+def make_model(name, kind):
+    if name == "LR":
+        return LogisticRegression(max_iter=1000, random_state=SEED)
+    if name == "RF":
+        if kind == "scholarship":
+            return RandomForestClassifier(n_estimators=100, max_depth=20,
+                                          random_state=SEED, n_jobs=-1)
+        return RandomForestClassifier(n_estimators=200, random_state=SEED, n_jobs=-1)
+    return MultinomialNB()
+
+
+def scholarship_pipe(feats, model):
+    steps = []
+    if "text" in feats:
+        steps.append(("words", TfidfVectorizer(max_features=5000, min_df=2, max_df=0.8), "text"))
+    if "len" in feats:
+        # Naive Bayes needs non-negative inputs, so its 0/1 length flag is passed unscaled.
+        scaler = "passthrough" if model == "NB" else StandardScaler()
+        steps.append(("length", scaler, ["short"]))
+    ct = ColumnTransformer(steps, sparse_threshold=0 if model == "RF" else 0.3)
+    return Pipeline([("features", ct), ("clf", make_model(model, "scholarship"))])
+
+
+def journal_pipe(feats, model, text_col="title", use_issn=False):
+    steps = []
+    if "text" in feats:
+        steps.append(("title", TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4),
+                                               max_features=3000, min_df=2, max_df=0.9), text_col))
+    if "flags" in feats:
+        steps.append(("listings", "passthrough", ["doaj", "scopus"]))
+    if use_issn:
+        steps.append(("issn", "passthrough", ["has_issn"]))
+    ct = ColumnTransformer(steps, sparse_threshold=0 if model == "RF" else 0.3)
+    return Pipeline([("features", ct), ("clf", make_model(model, "journal"))])
+
+
+def scholarship_builder(cell):
+    model, feat = cell
+    return lambda: scholarship_pipe(SCH_FEATURES[feat], model)
+
+
+def journal_builder(cell):
+    model, feat = cell
+    return lambda: journal_pipe(JRN_FEATURES[feat], model)
+
+
+# ================================ SPLITTING ================================
+def dev_holdout(pos, y):
+    dev, hold = train_test_split(pos, test_size=HOLDOUT_FRACTION,
+                                 stratify=y[pos], random_state=SEED)
+    return np.sort(dev), np.sort(hold)
+
+
+def cv_folds(pos, y, seed=SEED):
+    skf = StratifiedKFold(N_SPLITS, shuffle=True, random_state=seed)
+    return [(pos[tr], pos[te]) for tr, te in skf.split(np.zeros(len(pos)), y[pos])]
+
+
+# ================================ EVALUATION ================================
+def metrics_from(y_true, y_pred):
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    return {
+        "prec": 100 * precision_score(y_true, y_pred, zero_division=0),
+        "rec": 100 * recall_score(y_true, y_pred, zero_division=0),
+        "f1": f1_score(y_true, y_pred, zero_division=0),
+        "tp": int(tp), "tn": int(tn), "fp": int(fp), "fn": int(fn),
+    }
+
+
+def evaluate_cv(data, y, folds, build, extra=None):
+    fold_acc, n_tr, n_te, pos_all, pred_all = [], [], [], [], []
+    for tr, te in folds:
+        if extra is not None:
+            tr = np.concatenate([tr, extra])
+        pipe = build().fit(data.iloc[tr], y[tr])
+        pred = pipe.predict(data.iloc[te])
+        fold_acc.append(100 * accuracy_score(y[te], pred))
+        n_tr.append(len(tr))
+        n_te.append(len(te))
+        pos_all.append(te)
+        pred_all.append(pred)
+    pos_all = np.concatenate(pos_all)
+    pred_all = np.concatenate(pred_all)
+    out = metrics_from(y[pos_all], pred_all)
+    out.update({
+        "acc": float(np.mean(fold_acc)), "acc_sd": float(np.std(fold_acc)),
+        "fold_acc": np.array(fold_acc),
+        "n_train": float(np.mean(n_tr)), "n_test": float(np.mean(n_te)),
+        "pos": pos_all, "pred": pred_all,
+    })
+    return out
+
+
+def evaluate_holdout(data, y, build, train_pos, test_pos, extra=None):
+    tr = train_pos if extra is None else np.concatenate([train_pos, extra])
+    pipe = build().fit(data.iloc[tr], y[tr])
+    pred = pipe.predict(data.iloc[test_pos])
+    out = metrics_from(y[test_pos], pred)
+    out.update({"acc": float(accuracy_score(y[test_pos], pred) * 100), "acc_sd": None,
+                "pipe": pipe, "pred": pred, "n_test": int(len(test_pos))})
+    return out
+
+
+# ================================ STATISTICS ================================
+def corrected_t_p(diff, n_train, n_test):
+    """Corrected resampled t-test (Nadeau and Bengio, 2003)."""
+    k = len(diff)
+    mean = float(np.mean(diff))
+    var = float(np.var(diff, ddof=1))
+    if var == 0:
+        return mean, (1.0 if mean == 0 else 0.0)
+    se = np.sqrt((1.0 / k + n_test / n_train) * var)
+    return mean, float(2 * stats.t.sf(abs(mean / se), df=k - 1))
+
+
+def wilcoxon_p(diff):
+    if np.all(diff == 0):
+        return 1.0
+    return float(wilcoxon(diff).pvalue)
+
+
+def paired(a, b):
+    """Paired comparison on identical folds: a minus b, in accuracy points."""
+    diff = a["fold_acc"] - b["fold_acc"]
+    if np.all(diff == 0):
+        return {"mean": 0.0, "p_t": 1.0, "p_w": 1.0, "won": 0, "lost": 0}
+    mean, p_t = corrected_t_p(diff, a["n_train"], a["n_test"])
+    return {"mean": mean, "p_t": p_t, "p_w": wilcoxon_p(diff),
+            "won": int((diff > 0).sum()), "lost": int((diff < 0).sum())}
+
+
+# ================================ SELECTION ================================
+def pick_scholarship(cells, cv):
+    """Highest CV accuracy. Exact ties: no length flag first, then the simpler model."""
+    best = max(cv[k]["acc"] for k in cells)
+    tied = [k for k in cells if best - cv[k]["acc"] < TIE_TOL]
+    tied.sort(key=lambda k: ("length" in k[1], MODELS.index(k[0])))
+    return tied[0], tied, best
+
+
+def pick_journal(cv):
+    """Highest CV accuracy among eligible cells. Exact ties: the simpler model."""
+    best = max(cv[k]["acc"] for k in JRN_ELIGIBLE)
+    tied = [k for k in JRN_ELIGIBLE if best - cv[k]["acc"] < TIE_TOL]
+    tied.sort(key=lambda k: MODELS.index(k[0]))
+    return tied[0], tied, best
+
+
+def report_tie(tied, best, rule_text):
+    print(f"  Top CV accuracy: {best:.4f}% | cells at the top: "
+          + "; ".join(f"{m} | {f}" for m, f in tied))
+    if len(tied) > 1:
+        print(f"  Tie resolved by rule: {rule_text}")
+
+
+# ================================ PART 1: SCHOLARSHIP ================================
+def run_scholarship(S, y):
+    lens = S["text"].str.len().to_numpy()
+    aug = np.where(S["augmented"].to_numpy() == 1)[0]
+    orig = np.where(S["augmented"].to_numpy() == 0)[0]
+    dev, hold = dev_holdout(orig, y)
+    folds = cv_folds(dev, y)
+    cells = [(m, f) for m in MODELS for f in SCH_FEATURES]
+
+    banner("PART 1: SCHOLARSHIP AND INTERNSHIP (text: 'removed placeholders')")
+    print(f"  Posts {len(y)} (genuine {int((y == 0).sum())}, fraud {int((y == 1).sum())}) | "
+          f"original {len(orig)}, augmented {len(aug)} (training only) | "
+          f"development {len(dev)}, held-out {len(hold)}")
+
+    heading("1.1  Grid: 10-fold cross-validation (development set) and headline")
+    cv = {k: evaluate_cv(S, y, folds, scholarship_builder(k), extra=aug) for k in cells}
+    head, tied, best = pick_scholarship(cells, cv)
+    rows = [(f"{m} | {f}" + mark(cv[(m, f)], (m, f) == head, True, cv[head]), cv[(m, f)])
+            for m, f in cells]
+    metrics_table(rows, "Accuracy (CV)")
+    print()
+    report_tie(tied, best, "no length flag first, then the simpler model (LR before RF before NB)")
+    print(f"  Headline: {head[0]} | {head[1]} ({cv[head]['acc']:.2f}%)")
+    print("  Paired comparisons, headline vs each other cell (same folds):")
+    for k in cells:
+        if k != head:
+            print_paired(f"{head[0]} | {head[1]} vs {k[0]} | {k[1]}", paired(cv[head], cv[k]))
+
+    heading("1.2  Held-out: tested once per cell")
+    ho = {k: evaluate_holdout(S, y, scholarship_builder(k), dev, hold, extra=aug) for k in cells}
+    metrics_table([(f"{m} | {f}" + mark(ho[(m, f)], (m, f) == head, True, ho[head]), ho[(m, f)])
+                   for m, f in cells], "Accuracy (held-out)")
+    print(f"\n  One held-out post = {100 / len(hold):.2f} accuracy points.")
+
+    heading("1.3  Ablation: contribution of each input (CV accuracy)")
+    for m in MODELS:
+        w = cv[(m, "words only")]["acc"]
+        print(f"  {m}: length only {cv[(m, 'length only')]['acc']:.2f}% | words only {w:.2f}% | "
+              f"words + length {cv[(m, 'words + length')]['acc']:.2f}% | adding length to words "
+              f"{cv[(m, 'words + length')]['acc'] - w:+.2f} points")
+
+    heading("1.4  Augmentation (headline model)")
+    no_aug = evaluate_cv(S, y, folds, scholarship_builder(head), extra=None)
+    spread = max(no_aug["acc_sd"], cv[head]["acc_sd"])
+    closest_orig = closest_similarity(S["text"].to_numpy(), aug, orig)
+    closest_hold = closest_similarity(S["text"].to_numpy(), aug, hold)
+    print(f"  Without augmented posts {no_aug['acc']:.2f} ±{no_aug['acc_sd']:.2f} | "
+          f"with {cv[head]['acc']:.2f} ±{cv[head]['acc_sd']:.2f} | change "
+          f"{cv[head]['acc'] - no_aug['acc']:+.2f} points (spread {spread:.2f})")
+    print(f"  Median similarity of each augmented post to its nearest original: "
+          f"{np.median(closest_orig) * 100:.0f}% | augmented near-copies of held-out posts: "
+          f"{int((closest_hold > 0.8).sum())} of {len(aug)}")
+
+    heading("1.5  Length-matched pairs (within 15% length)")
+    pairs, gaps = match_by_length(lens, y, dev)
+    n_pairs = len(pairs) // 2
+    matched = {}
+    if n_pairs < MIN_MATCHED_PAIRS:
+        print(f"  {n_pairs} matched pairs: below {MIN_MATCHED_PAIRS}, check skipped.")
+    else:
+        gen_len = lens[pairs[y[pairs] == 0]].mean()
+        fr_len = lens[pairs[y[pairs] == 1]].mean()
+        print(f"  Pairs {n_pairs} | mean length genuine {gen_len:,.0f}, fraud {fr_len:,.0f} | "
+              f"mean gap {np.mean(gaps) * 100:.1f}%")
+        folds_m = cv_folds(pairs, y)
+        matched["words"] = evaluate_cv(S, y, folds_m, lambda: scholarship_pipe(("text",), "LR"))
+        matched["length"] = evaluate_cv(S, y, folds_m, lambda: scholarship_pipe(("len",), "LR"))
+        metrics_table([("LR | words only, length matched", matched["words"]),
+                       ("LR | length only, length matched", matched["length"])],
+                      "Accuracy (CV)")
+        pipe_m = scholarship_pipe(("text",), "LR").fit(S.iloc[pairs], y[pairs])
+        print("\n  Word weights on matched pairs (LR):")
+        print_weights(pipe_m, "LR", "fraud", "genuine")
+
+    heading("1.6  Split sensitivity (headline, three random splits)")
+    seed_acc = [evaluate_cv(S, y, cv_folds(dev, y, sd), scholarship_builder(head), extra=aug)["acc"]
+                for sd in SEEDS_TO_CHECK]
+    print(f"  {head[0]} | {head[1]}: " + ", ".join(f"{a:.2f}%" for a in seed_acc)
+          + f" | mean {np.mean(seed_acc):.2f}% | spread ±{np.std(seed_acc):.2f}")
+
+    heading("1.7  Shortcut checks")
+    has_genre = S["text"].str.contains(GENRE_PATTERN, flags=re.IGNORECASE, regex=True).to_numpy()
+    S_masked = S.copy()
+    S_masked["text"] = S["text"].str.replace(GENRE_PATTERN, " ", flags=re.IGNORECASE, regex=True)
+    cv_masked = evaluate_cv(S_masked, y, folds, lambda: scholarship_pipe(("text",), "LR"), extra=aug)
+    train_idx = np.concatenate([dev, aug])
+    base_fit = scholarship_pipe(("text",), "LR").fit(S.iloc[train_idx], y[train_idx])
+    mask_fit = scholarship_pipe(("text",), "LR").fit(S_masked.iloc[train_idx], y[train_idx])
+    flipped = int((base_fit.predict(S.iloc[hold]) != mask_fit.predict(S_masked.iloc[hold])).sum())
+    print(f"  Genre words: fraud posts with one {int(has_genre[y == 1].sum())} of {int((y == 1).sum())} | "
+          f"genuine {int(has_genre[y == 0].sum())} of {int((y == 0).sum())}")
+    print(f"  Words-only LR, CV: original {cv[('LR', 'words only')]['acc']:.2f}% | genre words removed "
+          f"{cv_masked['acc']:.2f}% | held-out predictions changed {flipped} of {len(hold)}")
+    print(f"  Mean length: genuine {lens[y == 0].mean():,.0f} characters | fraud {lens[y == 1].mean():,.0f}")
+    print(f"  Under {SHORT_TEXT_LIMIT} characters: genuine {int(S['short'][y == 0].sum())} of "
+          f"{int((y == 0).sum())} | fraud {int(S['short'][y == 1].sum())} of {int((y == 1).sum())}")
+    near = {}
+    for sub_name, label in [("Fraud_Advisory_Identification_Texts", "Warning-article posts"),
+                            ("Fraud_Reported_Texts", "Victim-report posts")]:
+        texts = S.loc[S["sub"] == sub_name, "text"]
+        near[label] = near_copy_pairs(texts)
+        print(f"  Near-copies, {label}: {len(texts)} posts, pairs {near[label][0]}, "
+              f"average similarity {near[label][1]:.3f}")
+
+    heading("1.8  Headline accuracy by sub-category (development, CV)")
+    pred_full = np.full(len(y), -1)
+    pred_full[cv[head]["pos"]] = cv[head]["pred"]
+    tbl = pd.DataFrame({"group": S["sub"].to_numpy()[dev],
+                        "ok": (pred_full[dev] == y[dev]).astype(int)})
+    tbl = tbl.groupby("group")["ok"].agg(["mean", "size"])
+    tbl["errors"] = ((1 - tbl["mean"]) * tbl["size"]).round().astype(int)
+    print(f"  {'Group (sub-category)':<42}{'Accuracy':>10}{'Posts':>8}{'Errors':>9}")
+    print("  " + "-" * 69)
+    for name, r in tbl.iterrows():
+        print(f"  {name:<42}{r['mean'] * 100:>9.2f}%{int(r['size']):>8}{int(r['errors']):>9}")
+
+    heading("1.9  Feature weights (trained on development plus augmented posts)")
+    for k in cells:
+        print(f"  {k[0]} | {k[1]}" + ("  [headline]" if k == head else ""))
+        print_weights(ho[k]["pipe"], k[0], "fraud", "genuine")
+        print()
+
+    return {"cells": cells, "cv": cv, "ho": ho, "head": head, "tied": tied, "best": best,
+            "matched": matched, "seed_acc": seed_acc, "near": near,
+            "weakest": tbl["mean"].idxmin(), "cv_masked": cv_masked,
+            "flipped": flipped, "n_hold": len(hold)}
+
+
+def match_by_length(lengths, y, pos):
+    """Pair each fraud post with the closest-length genuine post, without reuse."""
+    fraud = sorted([p for p in pos if y[p] == 1], key=lambda p: lengths[p])
+    available = {p for p in pos if y[p] == 0}
+    pairs, gaps = [], []
+    for f in fraud:
+        if not available:
+            break
+
+        def gap(g):
+            return abs(lengths[g] - lengths[f]) / max(lengths[g], lengths[f], 1)
+
+        best = min(available, key=gap)
+        if gap(best) <= MATCH_TOLERANCE:
+            pairs += [int(f), int(best)]
+            gaps.append(gap(best))
+            available.remove(best)
+    return np.array(sorted(pairs), dtype=int), gaps
+
+
+def closest_similarity(texts, src, ref):
+    X = TfidfVectorizer().fit(texts).transform(texts)
+    return cosine_similarity(X[src], X[ref]).max(axis=1)
+
+
+def near_copy_pairs(texts):
+    X = TfidfVectorizer().fit_transform(texts)
+    sim = cosine_similarity(X)
+    np.fill_diagonal(sim, 0)
+    return int(np.sum(sim > 0.8)) // 2, float(sim.mean())
+
+
+# ================================ PART 2: JOURNALS ================================
+def run_journals(J, y, issn_col):
+    dev, hold = dev_holdout(np.arange(len(y)), y)
+    folds = cv_folds(dev, y)
+    indexed = (J["doaj"] + J["scopus"]).to_numpy() > 0
+    cells = [(m, f) for m in MODELS for f in JRN_FEATURES]
+
+    banner("PART 2: JOURNALS (inputs: 'name', 'DOAJ', 'Scopus Indexed')")
+    print(f"  Journals {len(y)} (genuine {int((y == 0).sum())}, predatory {int((y == 1).sum())}) | "
+          f"development {len(dev)}, held-out {len(hold)} | ISSN column '{issn_col}'")
+
+    heading("2.1  Grid: 10-fold cross-validation (development set) and headline")
+    cv = {k: evaluate_cv(J, y, folds, journal_builder(k)) for k in cells}
+    head, tied, best = pick_journal(cv)
+    rows = [(f"{m} | {f}" + mark(cv[(m, f)], (m, f) == head, (m, f) in JRN_ELIGIBLE, cv[head]),
+             cv[(m, f)]) for m, f in cells]
+    metrics_table(rows, "Accuracy (CV)")
+    print()
+    print("  Eligible for the headline: LR and RF with title + listings.")
+    print("  Other cells are reported for comparison and are not selected.")
+    report_tie(tied, best, "the simpler model (LR before RF)")
+    print(f"  Headline: {head[0]} | {head[1]} ({cv[head]['acc']:.2f}%)")
+    lo = cv[("LR", "listings only")]
+    if np.array_equal(lo["pred"], cv[head]["pred"]):
+        print("  LR | listings only gives identical predictions on every fold, so the headline's "
+              "accuracy comes from the listing flags.")
+    print("  Paired comparisons, headline vs each other cell (same folds):")
+    for k in cells:
+        if k != head:
+            print_paired(f"{head[0]} | {head[1]} vs {k[0]} | {k[1]}", paired(cv[head], cv[k]))
+
+    heading("2.2  Held-out: tested once per cell")
+    ho = {k: evaluate_holdout(J, y, journal_builder(k), dev, hold) for k in cells}
+    metrics_table([(f"{m} | {f}" + mark(ho[(m, f)], (m, f) == head, (m, f) in JRN_ELIGIBLE, ho[head]),
+                    ho[(m, f)]) for m, f in cells], "Accuracy (held-out)")
+    unl_hold = int(((~indexed) & (y == 0))[hold].sum())
+    print(f"\n  Genuine journals outside DOAJ and Scopus in the held-out test: {unl_hold}")
+
+    heading("2.3  Ablation: contribution of each input (CV accuracy)")
+    for m in MODELS:
+        fl = cv[(m, "listings only")]["acc"]
+        print(f"  {m}: listings only {fl:.2f}% | title only {cv[(m, 'title only')]['acc']:.2f}% | "
+              f"title + listings {cv[(m, 'title + listings')]['acc']:.2f}% | adding title to listings "
+              f"{cv[(m, 'title + listings')]['acc'] - fl:+.2f} points")
+
+    heading("2.4  Naive Bayes on listings: diagnostic (excluded from headline)")
+    pattern = np.select(
+        [(J["doaj"] == 1) & (J["scopus"] == 1), J["doaj"] == 1, J["scopus"] == 1],
+        ["both", "DOAJ only", "Scopus only"], default="neither")
+    order = ["both", "DOAJ only", "Scopus only", "neither"]
+    print(f"  {'Listing pattern':<16}{'Journals':>10}{'Genuine':>10}{'Predatory':>11}")
+    for name in order:
+        m = pattern == name
+        print(f"  {name:<16}{int(m.sum()):>10}{int((y[m] == 0).sum()):>10}{int((y[m] == 1).sum()):>11}")
+    nb_cv = cv[("NB", "listings only")]
+    print("\n  Naive Bayes out-of-fold calls by pattern (development set):")
+    for name in order:
+        m = pattern[nb_cv["pos"]] == name
+        if m.sum():
+            print(f"  {name:<16}{int(m.sum()):>10} tested, called predatory "
+                  f"{float((nb_cv['pred'][m] == 1).mean() * 100):>6.1f}%")
+    nb_all = MultinomialNB().fit(J[["doaj", "scopus"]].to_numpy(), y)
+    print(f"\n  Class counts (0 genuine, 1 predatory): {nb_all.class_count_.astype(int).tolist()}")
+    print("  Feature counts per class (rows: 0 and 1; columns: DOAJ, Scopus):")
+    print("    " + str(nb_all.feature_count_.astype(int)).replace("\n", "\n    "))
+    print("  Predicted probability of predatory, fitted on all journals:")
+    for name, d, s in [("both", 1, 1), ("DOAJ only", 1, 0),
+                       ("Scopus only", 0, 1), ("neither", 0, 0)]:
+        print(f"    {name:<16}{nb_all.predict_proba([[d, s]])[0][1]:>8.4f}")
+
+    heading("2.5  ISSN ablation (LR, title + listings)")
+    issn_m_cv = evaluate_cv(J, y, folds,
+                            lambda: journal_pipe(("text", "flags"), "LR", text_col="title_issn"))
+    issn_f_cv = evaluate_cv(J, y, folds, lambda: journal_pipe(("text", "flags"), "LR", use_issn=True))
+    issn_m_ho = evaluate_holdout(J, y, lambda: journal_pipe(("text", "flags"), "LR",
+                                                            text_col="title_issn"), dev, hold)
+    issn_f_ho = evaluate_holdout(J, y, lambda: journal_pipe(("text", "flags"), "LR",
+                                                            use_issn=True), dev, hold)
+    metrics_table([("LR | title + listings", cv[("LR", "title + listings")]),
+                   ("LR | title with ISSN merged", issn_m_cv),
+                   ("LR | title + listings + has-ISSN flag", issn_f_cv)], "Accuracy (CV)")
+    base_pred = ho[("LR", "title + listings")]["pred"]
+    print(f"\n  Held-out predictions changed vs without ISSN: merged "
+          f"{int((issn_m_ho['pred'] != base_pred).sum())} of {len(hold)} | flag "
+          f"{int((issn_f_ho['pred'] != base_pred).sum())} of {len(hold)}")
+
+    heading("2.6  Journal shortcut and label checks")
+    miss = J["has_issn"].to_numpy() == 0
+    print(f"  Journals without an ISSN: {int(miss.sum())} "
+          f"(genuine {int((miss & (y == 0)).sum())}, predatory {int((miss & (y == 1)).sum())})")
+    print(f"  Predatory journals listed in DOAJ or Scopus: {int((indexed & (y == 1)).sum())} of "
+          f"{int((y == 1).sum())}")
+    print(f"  Genuine journals listed in DOAJ or Scopus: {int((indexed & (y == 0)).sum())} of "
+          f"{int((y == 0).sum())}")
+    print(f"  Genuine journals unlisted: {int(((~indexed) & (y == 0)).sum())} "
+          f"(development {int(((~indexed) & (y == 0))[dev].sum())}, held-out {unl_hold})")
+
+    heading("2.7  Split sensitivity (headline, three random splits)")
+    seed_acc = [evaluate_cv(J, y, cv_folds(dev, y, sd), journal_builder(head))["acc"]
+                for sd in SEEDS_TO_CHECK]
+    print(f"  {head[0]} | {head[1]}: " + ", ".join(f"{a:.2f}%" for a in seed_acc)
+          + f" | mean {np.mean(seed_acc):.2f}% | spread ±{np.std(seed_acc):.2f}")
+
+    heading("2.8  Feature weights (trained on development set)")
+    for k in cells:
+        print(f"  {k[0]} | {k[1]}" + ("  [headline]" if k == head else ""))
+        print_weights(ho[k]["pipe"], k[0], "predatory", "genuine")
+        print()
+
+    return {"cells": cells, "cv": cv, "ho": ho, "head": head, "tied": tied, "best": best,
+            "seed_acc": seed_acc, "issn_m_cv": issn_m_cv, "issn_f_cv": issn_f_cv,
+            "issn_m_ho": issn_m_ho, "issn_f_ho": issn_f_ho, "dev": dev, "hold": hold}
+
+
+# ================================ SAVE ================================
+def save_model(pipe, name, meta):
+    os.makedirs(SAVE_DIR, exist_ok=True)
+    joblib.dump(pipe, os.path.join(SAVE_DIR, f"{name}_model.pkl"))
+    with open(os.path.join(SAVE_DIR, f"{name}_meta.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+
+
+def save_headlines(sch, jrn):
+    h_s = sch["head"]
+    m_s = sch["ho"][h_s]
+    save_model(m_s["pipe"], "scholarship", {
+        "classifier": "scholarship and internship",
+        "model": h_s[0],
+        "features": h_s[1],
+        "required_inputs": ["removed placeholders (text)"],
+        "trained_on": "development set plus augmented posts",
+        "cv_accuracy_percent": round(sch["cv"][h_s]["acc"], 2),
+        "heldout_accuracy_percent": round(m_s["acc"], 2),
+        "heldout_posts": m_s["n_test"],
+        "sklearn_version": sklearn.__version__,
+    })
+    h_j = jrn["head"]
+    m_j = jrn["ho"][h_j]
+    save_model(m_j["pipe"], "journal", {
+        "classifier": "journal",
+        "model": h_j[0],
+        "features": ["name (character 2-4 grams)", "DOAJ flag", "Scopus Indexed flag"],
+        "required_inputs": ["name", "DOAJ", "Scopus Indexed"],
+        "trained_on": "development set",
+        "cv_accuracy_percent": round(jrn["cv"][h_j]["acc"], 2),
+        "heldout_accuracy_percent": round(m_j["acc"], 2),
+        "heldout_posts": m_j["n_test"],
+        "sklearn_version": sklearn.__version__,
+    })
+
+
+# ================================ SUMMARY ================================
+def summary_tables(sch, jrn):
+    banner("SUMMARY TABLE: ALL MODELS COMPARED")
+    h_s, h_j = sch["head"], jrn["head"]
+
+    cv_rows, ho_rows = [], []
+    for m, f in sch["cells"]:
+        k = (m, f)
+        cv_rows.append((f"Scholarship | {m} | {f}" + mark(sch["cv"][k], k == h_s, True, sch["cv"][h_s]),
+                        sch["cv"][k]))
+        ho_rows.append((f"Scholarship | {m} | {f}" + mark(sch["ho"][k], k == h_s, True, sch["ho"][h_s]),
+                        sch["ho"][k]))
+    for m, f in jrn["cells"]:
+        k = (m, f)
+        elig = k in JRN_ELIGIBLE
+        cv_rows.append((f"Journal | {m} | {f}" + mark(jrn["cv"][k], k == h_j, elig, jrn["cv"][h_j]),
+                        jrn["cv"][k]))
+        ho_rows.append((f"Journal | {m} | {f}" + mark(jrn["ho"][k], k == h_j, elig, jrn["ho"][h_j]),
+                        jrn["ho"][k]))
+    cv_rows += [
+        ("Journal | LR | title with ISSN merged", jrn["issn_m_cv"]),
+        ("Journal | LR | title + listings + has-ISSN", jrn["issn_f_cv"]),
+    ]
+    ho_rows += [
+        ("Journal | LR | title with ISSN merged", jrn["issn_m_ho"]),
+        ("Journal | LR | title + listings + has-ISSN", jrn["issn_f_ho"]),
+    ]
+
+    heading("Cross-validation (development set, 10 folds). Accuracy is mean ± SD across folds.")
+    metrics_table(cv_rows, "Accuracy (CV)")
+    heading("Held-out (tested once per model)")
+    metrics_table(ho_rows, "Accuracy (held-out)")
+
+    heading("Headline models")
+    print(f"  Scholarship: {h_s[0]} | {h_s[1]}")
+    print(f"    CV accuracy {sch['cv'][h_s]['acc']:.2f} ±{sch['cv'][h_s]['acc_sd']:.2f} | "
+          f"held-out accuracy {sch['ho'][h_s]['acc']:.2f}% | held-out F1 {sch['ho'][h_s]['f1']:.4f}")
+    print(f"  Journal: {h_j[0]} | {h_j[1]}")
+    print(f"    CV accuracy {jrn['cv'][h_j]['acc']:.2f} ±{jrn['cv'][h_j]['acc_sd']:.2f} | "
+          f"held-out accuracy {jrn['ho'][h_j]['acc']:.2f}% | held-out F1 {jrn['ho'][h_j]['f1']:.4f}")
+
+    heading("Shortcut and label checks")
+    print(f"  Length flag alone (CV, LR): {sch['cv'][('LR', 'length only')]['acc']:.2f}%")
+    print(f"  Genre words removed: CV {sch['cv_masked']['acc']:.2f}% | held-out predictions changed "
+          f"{sch['flipped']} of {sch['n_hold']}")
+    print(f"  Weakest scholarship sub-category: {sch['weakest']}")
+    print("  Near-copy pairs: " + ", ".join(f"{k} {v[0]}" for k, v in sch["near"].items()))
+    print(f"  Seed spread, scholarship headline: ±{np.std(sch['seed_acc']):.2f} | "
+          f"journal headline: ±{np.std(jrn['seed_acc']):.2f}")
+    print(f"  Naive Bayes on listings: CV accuracy {jrn['cv'][('NB', 'listings only')]['acc']:.2f}% "
+          "(below chance, not selected)")
+
+
+# ================================ FINAL COMPARISON ================================
+def final_comparison(sch, jrn):
+    banner("FINAL COMPARISON: THREE MODELS PER CLASSIFIER")
+    hs, hj = sch["head"], jrn["head"]
+
+    heading("SCHOLARSHIP AND INTERNSHIP | input: 'removed placeholders' | feature set: words only")
+    s_cells = [(m, "words only") for m in MODELS]
+    print("  Cross-validation (development set, 10 folds):")
+    compact_table([(f"{k[0]} | {k[1]}" + mark(sch["cv"][k], k == hs, True, sch["cv"][hs]), sch["cv"][k])
+                   for k in s_cells], "Accuracy (CV)")
+    print("\n  Held-out (tested once):")
+    compact_table([(f"{k[0]} | {k[1]}" + mark(sch["ho"][k], k == hs, True, sch["ho"][hs]), sch["ho"][k])
+                   for k in s_cells], "Accuracy (held-out)")
+
+    heading("JOURNALS | inputs: 'name', 'DOAJ', 'Scopus Indexed' | feature set: title + listings")
+    j_cells = [(m, "title + listings") for m in MODELS]
+    print("  Cross-validation (development set, 10 folds):")
+    compact_table([(f"{k[0]} | {k[1]}" + mark(jrn["cv"][k], k == hj, k in JRN_ELIGIBLE, jrn["cv"][hj]),
+                    jrn["cv"][k]) for k in j_cells], "Accuracy (CV)")
+    print("\n  Held-out (tested once):")
+    compact_table([(f"{k[0]} | {k[1]}" + mark(jrn["ho"][k], k == hj, k in JRN_ELIGIBLE, jrn["ho"][hj]),
+                    jrn["ho"][k]) for k in j_cells], "Accuracy (held-out)")
+    print("\n  Naive Bayes is shown for completeness. It is not eligible for the journal headline,")
+    print("  because on listing flags alone it scores below chance (section 2.4).")
+
+
+def final_summary(sch, jrn):
+    hs, hj = sch["head"], jrn["head"]
+    ms, mj = sch["ho"][hs], jrn["ho"][hj]
+    banner("FINAL SUMMARY")
+    print("  Scholarship and internship (input: 'removed placeholders')")
+    print(f"    Final model: {hs[0]} | {hs[1]}")
+    print(f"    CV accuracy {sch['cv'][hs]['acc']:.2f} ±{sch['cv'][hs]['acc_sd']:.2f}% | "
+          f"held-out accuracy {ms['acc']:.2f}% | held-out precision {ms['prec']:.2f}% | "
+          f"held-out recall {ms['rec']:.2f}% | held-out F1 {ms['f1']:.4f}")
+    print("  Journals (inputs: 'name', 'DOAJ', 'Scopus Indexed')")
+    print(f"    Final model: {hj[0]} | {hj[1]}")
+    print(f"    CV accuracy {jrn['cv'][hj]['acc']:.2f} ±{jrn['cv'][hj]['acc_sd']:.2f}% | "
+          f"held-out accuracy {mj['acc']:.2f}% | held-out precision {mj['prec']:.2f}% | "
+          f"held-out recall {mj['rec']:.2f}% | held-out F1 {mj['f1']:.4f}")
+    print()
+    print("=" * WIDTH)
+    print(f"FINAL MODEL, SCHOLARSHIP AND INTERNSHIP: {hs[0]} on words of 'removed placeholders' "
+          f"(held-out accuracy {ms['acc']:.2f}%)")
+    print(f"FINAL MODEL, JOURNALS: {hj[0]} on 'name' + 'DOAJ' + 'Scopus Indexed' "
+          f"(held-out accuracy {mj['acc']:.2f}%)")
+    print("=" * WIDTH)
+
+
+# ================================ MAIN ================================
+def main():
+    if not os.path.exists(DATASET):
+        raise SystemExit(f"'{DATASET}' not found. Put it in the same folder as this script.")
+    S, y_s = load_scholarship()
+    sch = run_scholarship(S, y_s)
+    J, y_j, issn_col = load_journal()
+    jrn = run_journals(J, y_j, issn_col)
+    save_headlines(sch, jrn)
+    summary_tables(sch, jrn)
+    final_comparison(sch, jrn)
+    final_summary(sch, jrn)
+    print(f"\n  Saved: {SAVE_DIR}/scholarship_model.pkl and {SAVE_DIR}/journal_model.pkl")
+
+
+if __name__ == "__main__":
+    main()
