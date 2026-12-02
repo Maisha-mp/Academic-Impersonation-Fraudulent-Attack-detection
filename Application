@@ -1,1 +1,624 @@
-A web prototype would be deployed so that students can easily use it to identify whether a specific scholarship offer sample, internship offer sample and Journal name is legitimate or not. 
+"""
+Fraud Checker - Flask web app (open access, no accounts)
+Loads the saved models from models/ and serves the pages.
+Check history is saved in each visitor's own browser (localStorage), never on the server.
+Local test:  python app.py   then open http://127.0.0.1:5000
+"""
+import os
+import re
+
+import joblib
+import numpy as np
+import pandas as pd
+from scipy.sparse import issparse
+from flask import Flask, abort, flash, render_template, request
+from jinja2 import DictLoader
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_DIR = os.path.join(BASE_DIR, "models")
+CHECK_KINDS = ("scholarship", "internship", "journal")
+
+# Saved headline models (produced by evaluate_all.py).
+SCH_MODEL = joblib.load(os.path.join(MODEL_DIR, "scholarship_model.pkl"))   # words only
+JRN_MODEL = joblib.load(os.path.join(MODEL_DIR, "journal_model.pkl"))       # title + DOAJ + Scopus
+
+# ---------------------------------------------------------------------------
+# Content for the Learn page
+# ---------------------------------------------------------------------------
+LEARN_TITLE = "Why checking offers matters"
+LEARN_SECTIONS = [
+    ("The knowledge gap",
+     "Fake scholarships, internships and journals work because they reach students who "
+     "are hopeful, busy and under pressure, and many students have never been shown how "
+     "to check an offer. Scammers depend on that gap."),
+    ("What this tool does",
+     "It reads an offer and gives a score for how closely it resembles known fraud. It is "
+     "a screening aid, not a final verdict: a high score means look closer, and a low "
+     "score does not prove an offer is real."),
+]
+RED_FLAGS = [
+    "You are asked to pay a fee to apply, to be 'selected', or to receive funds.",
+    "The message creates panic: 'last chance', 'reply in 24 hours'.",
+    "Acceptance or funding is guaranteed without any real selection process.",
+    "Contact is only through a free email address or a chat app.",
+    "You never applied, yet you were 'chosen' (this is common with journal invitations).",
+    "A journal promises very fast peer review, or you cannot find it in DOAJ or Scopus.",
+]
+VERIFY_STEPS = [
+    ("Find the official website yourself",
+     "Type the organisation's address into your browser or search for it. Do not trust "
+     "links inside the message you received."),
+    ("Confirm with a second, independent source",
+     "Look for the same offer somewhere else you trust, such as your university's "
+     "scholarship or career office. One source is never enough, including this tool."),
+    ("For journals, check the indexes",
+     "Search the journal in DOAJ and in Scopus, and look for a real editorial board and a "
+     "clear peer-review policy. Think. Check. Submit. (thinkchecksubmit.org) is a free "
+     "checklist."),
+    ("Be careful with fees and personal data",
+     "Genuine scholarships and internships rarely ask for a fee to receive an offer. If "
+     "money, bank details or a passport copy are requested, stop and ask someone you trust."),
+    ("Ask before you act",
+     "Show the offer to a teacher or supervisor before you reply."),
+]
+# Shown in the result card, separate from the page-wide "screening aid" strip.
+VERIFY_NOTE = ("Confirm this offer with at least one more independent source, and use the "
+               "organisation's official website, not links in the message.")
+
+SHORT_TEXT_LIMIT = 195   # same cut-off as evaluate_all.py (characters)
+FEATURE_LABELS = {"length__short": "very short post (under 195 characters)"}
+
+MIN_WORDS = 20   # below this, the result page warns that the score may be unreliable
+
+KIND_INFO = {
+    "scholarship": {"title": "Scholarship",
+                    "blurb": "Paste a scholarship or grant post."},
+    "internship": {"title": "Internship",
+                   "blurb": "Paste an internship or job post."},
+    "journal": {"title": "Journal",
+                "blurb": "Enter a journal name and its DOAJ / Scopus status."},
+}
+
+JRN_NOTE = ("Based on the DOAJ and Scopus status you reported. The title alone is not "
+            "used for a verdict.")
+BLOCKED_NOTE = ("The title alone isn't enough to judge this journal. Check DOAJ and Scopus "
+                "first, then return and select the status you found.")
+CONFIRM_NOTE = ("Please confirm you searched DOAJ and Scopus for this journal and that your "
+                "answer is correct. A wrong answer can make a legitimate journal look "
+                "predatory, or hide a predatory one.")
+
+# Placeholders replaced during anonymization. Same order as the Excel formula.
+PLACEHOLDERS = ["s_amount", "x_location", "o_org", "n_name", "u_university",
+                "t_time", "d_deadline", "y_year", "d_duration"]
+
+
+def clean_text(raw):
+    """Reproduces the 'removed placeholders' column: the Excel formula
+    SUBSTITUTE x9 then TRIM, applied in the same order."""
+    s = "" if raw is None else str(raw)
+    for p in PLACEHOLDERS:
+        s = s.replace(p, "")
+    s = re.sub(r" +", " ", s)
+    return s.strip(" ")
+
+
+def make_result(p, noun, note="", path=""):
+    fraud = p >= 0.5
+    return {"fraud": fraud,
+            "label": ("Likely " + noun) if fraud else "Likely genuine",
+            "pct": round(p * 100, 1), "noun": noun, "note": note, "path": path}
+
+
+def explain(model, frame, top=6):
+    """Which words/factors pushed this score up or down.
+    Works when the saved model is a scikit-learn Pipeline ending in a linear classifier
+    (e.g. logistic regression). For anything else it returns None and the page simply
+    hides the 'Why this score' block."""
+    try:
+        pre, clf = model[:-1], model[-1]
+        X = pre.transform(frame)
+        names = pre.get_feature_names_out()
+        row = X.toarray()[0] if issparse(X) else np.asarray(X)[0]
+        contrib = row * clf.coef_[0]
+        pairs = []
+        for i in np.nonzero(contrib)[0]:
+            nm = str(names[i])
+            pairs.append((FEATURE_LABELS.get(nm, nm.split("__", 1)[-1]), float(contrib[i])))
+        up = sorted((p for p in pairs if p[1] > 0), key=lambda p: -p[1])[:top]
+        down = sorted((p for p in pairs if p[1] < 0), key=lambda p: p[1])[:top]
+        return {"up": [{"word": w} for w, _ in up],
+                "down": [{"word": w} for w, _ in down]}
+    except Exception:
+        return None
+
+
+def explain_journal(model, doaj, scopus):
+    """Plain-language reasons for a journal score. The title's character patterns are not
+    readable by students, so only the DOAJ and Scopus answers are explained."""
+    try:
+        names = [str(n) for n in model[:-1].get_feature_names_out()]
+        coef = dict(zip(names, model[-1].coef_[0]))
+        lines = []
+        for key, label, ans in (("listings__doaj", "DOAJ", doaj),
+                                ("listings__scopus", "Scopus", scopus)):
+            if coef[key] >= 0:
+                continue   # a listing that does not point toward genuine: skip, do not guess
+            if ans == "listed":
+                lines.append(f"Listed in {label}: this pulls the score down, toward genuine.")
+            elif ans == "not_listed":
+                lines.append(f"Not listed in {label}: the model treats a {label} listing as a "
+                             f"sign of a genuine journal, so without it the score stays higher.")
+        if not lines:
+            return None
+        lines.append("The title is also part of the model, but its letter patterns are not "
+                     "meaningful to read, so they are not listed here.")
+        return {"lines": lines, "up": [], "down": []}
+    except Exception:
+        return None
+
+
+def describe(answer):
+    return {"listed": "listed", "not_listed": "not listed"}.get(answer, "not checked")
+
+
+app = Flask(__name__)
+# Only needed for flash messages (no accounts or logins any more).
+app.secret_key = os.environ.get("FLASK_SECRET", "dev-only-change-me")
+
+
+@app.context_processor
+def inject_globals():
+    return {"kinds": KIND_INFO}
+
+
+@app.route("/")
+def dashboard():
+    return render_template("dashboard.html")
+
+
+@app.route("/learn")
+def learn():
+    return render_template("learn.html", title=LEARN_TITLE, sections=LEARN_SECTIONS,
+                           flags=RED_FLAGS, steps=VERIFY_STEPS)
+
+
+@app.route("/check/<kind>", methods=["GET", "POST"])
+def check(kind):
+    if kind not in CHECK_KINDS:
+        abort(404)
+    result = None
+    blocked = None
+    record = None
+    why = None
+    copy_text = None
+    form = request.form if request.method == "POST" else {}
+
+    if request.method == "POST":
+        summary = ""
+        if kind == "journal":
+            title = request.form.get("title", "").strip()
+            doaj = request.form.get("doaj", "not_checked")
+            scopus = request.form.get("scopus", "not_checked")
+            confirmed = bool(request.form.get("confirm"))
+
+            if not title:
+                flash("Enter the journal name.")
+            elif doaj == "not_checked" or scopus == "not_checked":
+                blocked = True
+            elif not confirmed:
+                flash(CONFIRM_NOTE)
+            else:
+                frame = pd.DataFrame({
+                    "title": [title],
+                    "doaj": [1 if doaj == "listed" else 0],
+                    "scopus": [1 if scopus == "listed" else 0],
+                })
+                p = float(JRN_MODEL.predict_proba(frame)[0][1])
+                path = (f"Reported status: DOAJ {describe(doaj)}, Scopus {describe(scopus)}. "
+                        f"Based on the listing status you reported.")
+                result = make_result(p, "predatory", JRN_NOTE, path)
+                why = explain_journal(JRN_MODEL, doaj, scopus)
+                summary = title
+
+        else:
+            raw = request.form.get("text", "").strip()
+            if not raw:
+                flash("Paste the post text.")
+            else:
+                text = clean_text(raw)
+                # "short" is only used if the saved model was trained with the length flag.
+                frame = pd.DataFrame({"text": [text],
+                                      "short": [int(len(text) < SHORT_TEXT_LIMIT)]})
+                p = float(SCH_MODEL.predict_proba(frame)[0][1])
+                result = make_result(p, "fraudulent")
+                why = explain(SCH_MODEL, frame)
+                n_words = len(text.split())
+                if n_words < MIN_WORDS:
+                    result["warning"] = (f"This text is only {n_words} words long. Very short "
+                                         f"text can give an unreliable score, so paste the "
+                                         f"full post if you can.")
+                summary = text[:80]
+
+        if result:
+            # The browser saves this in localStorage; the server keeps nothing.
+            record = {"kind": kind, "summary": summary, "label": result["label"],
+                      "fraud": result["fraud"]}
+            what = ('"' + summary + '"') if kind == "journal" else "an offer"
+            copy_text = ("Fraud Checker (" + KIND_INFO[kind]["title"].lower() + " check): "
+                         + what + " was rated '" + result["label"] + "', score "
+                         + str(result["pct"]) + " out of 100. This is a screening aid, "
+                         "not a final verdict. Verify it with more than one source.")
+
+    return render_template("check.html", kind=kind, info=KIND_INFO[kind], result=result,
+                           blocked=blocked, record=record, form=form, why=why,
+                           copy_text=copy_text, verify_note=VERIFY_NOTE,
+                           confirm_note=CONFIRM_NOTE, blocked_note=BLOCKED_NOTE)
+
+
+@app.route("/history")
+def history():
+    # The table is filled in by the browser from localStorage.
+    return render_template("history.html")
+
+
+TEMPLATES = {
+"base.html": r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fraud Checker for Students</title>
+<style>
+/* Colour split: 60% neutral surfaces, 30% primary navy, 10% red accent. */
+:root{
+--neutral-bg:#F5F7FA;      /* 60%: page background */
+--neutral-card:#FFFFFF;    /* 60%: cards and inputs */
+--neutral-line:#D9E0E8;
+--ink:#1B2430;             /* text: strong contrast on white */
+--muted:#55606E;
+--primary:#1F4E79;         /* 30%: navy for navigation, buttons, hero */
+--primary-d:#163A59;
+--primary-soft:#E8F0F7;
+--accent:#B42318;          /* 10%: red for warnings, red flags, fraud results */
+--accent-d:#8E1B12;
+--accent-soft:#FBE4E1;
+--fs:clamp(15px,0.35vw + 0.85rem,18px)}
+*{box-sizing:border-box}
+html{font-size:var(--fs)}
+body{margin:0;background:var(--neutral-bg);color:var(--ink);line-height:1.6;
+font-family:"Nunito","Segoe UI",system-ui,-apple-system,sans-serif}
+h1{font-size:clamp(1.6rem,2.5vw + 1rem,2.5rem);line-height:1.15;margin:.2rem 0 .5rem}
+h2{font-size:1.25rem;margin:.2rem 0 .5rem}
+a{color:var(--primary-d)}
+.top{background:var(--neutral-card);border-bottom:1px solid var(--neutral-line);position:sticky;top:0;z-index:5}
+.top-in{max-width:1000px;margin:0 auto;padding:.6rem 1rem;display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+.brand{font-weight:800;color:var(--primary);text-decoration:none;font-size:1.1rem}
+.nav{display:flex;gap:.3rem;flex-wrap:wrap}
+.nav a{display:inline-flex;align-items:center;min-height:44px;padding:.4rem .9rem;border-radius:8px;color:var(--ink);text-decoration:none;font-weight:600;font-size:.95rem}
+.nav a:hover{background:var(--primary-soft)}
+.nav a[aria-current=page]{background:var(--primary);color:#fff}
+.main{max-width:1000px;margin:0 auto;padding:1.5rem 1rem 3rem}
+.hero{background:var(--primary);color:#fff;border-radius:12px;padding:clamp(1.2rem,4vw,2.4rem);margin-bottom:1.6rem}
+.hero h1{color:#fff}
+.hero p{max-width:40rem;font-size:1.05rem;margin:.3rem 0 1.1rem}
+.hero .btn{background:#fff;color:var(--primary-d)}
+.hero .btn:hover{background:var(--primary-soft)}
+.card{background:var(--neutral-card);border:1px solid var(--neutral-line);border-radius:12px;padding:1.3rem;margin-bottom:1rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin-bottom:1.2rem}
+.cards .card{margin:0;border-top:4px solid var(--primary);display:flex;flex-direction:column;gap:.3rem}
+.cards .card p{margin:0 0 .6rem;color:var(--muted);flex:1}
+/* Red-flag cards: light red background, red accent. */
+.card.alert{background:var(--accent-soft);border-color:#F0B9B2}
+.card.alert h2{color:var(--accent-d)}
+.card.alert .flags li{background:var(--neutral-card);border-left:4px solid var(--accent)}
+label{display:block;color:var(--muted);font-weight:600;font-size:.95rem;margin:.8rem 0 .3rem}
+input,textarea{width:100%;min-height:44px;padding:.7rem .85rem;border:1px solid #B8C2CE;border-radius:8px;font:inherit;background:#fff;color:var(--ink)}
+input:focus,textarea:focus,.btn:focus-visible,a:focus-visible,.nav a:focus-visible{outline:3px solid #F2B705;outline-offset:2px}
+input[type=radio],input[type=checkbox]{width:auto;min-height:auto;accent-color:var(--primary)}
+textarea{min-height:180px;resize:vertical}
+fieldset{border:1px solid var(--neutral-line);border-radius:8px;padding:.7rem 1rem;margin:1rem 0}
+legend{color:var(--ink);font-weight:700;padding:0 .4rem}
+fieldset label{display:inline-flex;align-items:center;gap:.3rem;min-height:44px;margin:.2rem 1.2rem .2rem 0;color:var(--ink);font-weight:500}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;background:var(--primary);color:#fff;border:0;border-radius:8px;padding:.7rem 1.4rem;cursor:pointer;text-decoration:none;font:inherit;font-weight:700}
+.btn:hover{background:var(--primary-d)}
+.btn.ghost{background:var(--neutral-card);color:var(--ink);border:1px solid #B8C2CE}
+.btn.ghost:hover{background:var(--primary-soft)}
+.btn.small{padding:.5rem 1rem;font-size:.95rem}
+.hint{display:block;color:var(--muted);font-size:.9rem;margin-top:.3rem}
+.warn{padding:.9rem 1rem;border-radius:8px;background:var(--neutral-card);border:1px solid var(--neutral-line);border-left:4px solid var(--accent);margin:1rem 0}
+.warn label{margin:0;color:var(--ink)}
+.flash{padding:.8rem 1rem;border-radius:8px;background:var(--primary-soft);border:1px solid var(--neutral-line);margin-bottom:1rem}
+.verdict{display:inline-block;padding:.4rem 1rem;border-radius:999px;color:#fff;font-weight:700;font-size:1.05rem;background:var(--primary)}
+.verdict.v-bad{background:var(--accent)}
+.result-ok{border-left:6px solid var(--primary)}
+.result-bad{border-left:6px solid var(--accent)}
+.steps{counter-reset:s;list-style:none;padding:0;margin:0}
+.steps li{counter-increment:s;position:relative;padding:.3rem 0 .3rem 2.6rem;margin:.5rem 0}
+.steps li::before{content:counter(s);position:absolute;left:0;top:.2rem;width:1.9rem;height:1.9rem;border-radius:50%;background:var(--primary);color:#fff;font-weight:700;display:flex;align-items:center;justify-content:center}
+.flags{list-style:none;padding:0;margin:0}
+.flags li{padding:.6rem .9rem;margin:.5rem 0;border-radius:8px;background:var(--primary-soft);border-left:4px solid var(--primary)}
+.chips{display:flex;flex-wrap:wrap;gap:.4rem;margin:.3rem 0 .8rem}
+.chip{display:inline-block;padding:.25rem .8rem;border-radius:999px;font-weight:600;font-size:.92rem}
+.chip.up{background:var(--accent-soft);color:var(--accent-d)}
+.chip.down{background:var(--primary-soft);color:var(--primary-d)}
+.notice{padding:.8rem 1rem;border-radius:8px;background:var(--primary-soft);border-left:4px solid var(--primary);margin:.9rem 0}
+.strip{background:var(--neutral-card);border-bottom:1px solid var(--neutral-line);text-align:center;font-size:.9rem;font-weight:600;color:var(--muted);padding:.4rem 1rem}
+.foot{text-align:center;color:var(--muted);font-size:.88rem;padding:1.2rem 1rem}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th,td{padding:.6rem;border-bottom:1px solid var(--neutral-line);text-align:left;vertical-align:top}
+th{color:var(--muted);font-size:.88rem}
+.pill{display:inline-block;padding:.15rem .7rem;border-radius:999px;font-weight:700;font-size:.88rem;background:var(--primary-soft);color:var(--primary-d)}
+.pill.bad{background:var(--accent-soft);color:var(--accent-d)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style></head>
+<body>
+<header class="top"><div class="top-in">
+<a class="brand" href="{{ url_for('dashboard') }}">Fraud Checker</a>
+<nav class="nav" aria-label="Main">
+<a href="{{ url_for('dashboard') }}"{% if request.endpoint == 'dashboard' %} aria-current="page"{% endif %}>Home</a>
+<a href="{{ url_for('check', kind='scholarship') }}"{% if request.endpoint == 'check' and kind == 'scholarship' %} aria-current="page"{% endif %}>Scholarship</a>
+<a href="{{ url_for('check', kind='internship') }}"{% if request.endpoint == 'check' and kind == 'internship' %} aria-current="page"{% endif %}>Internship</a>
+<a href="{{ url_for('check', kind='journal') }}"{% if request.endpoint == 'check' and kind == 'journal' %} aria-current="page"{% endif %}>Journal</a>
+<a href="{{ url_for('learn') }}"{% if request.endpoint == 'learn' %} aria-current="page"{% endif %}>Learn</a>
+<a href="{{ url_for('history') }}"{% if request.endpoint == 'history' %} aria-current="page"{% endif %}>History</a>
+</nav>
+</div></header>
+<div class="strip">A screening aid, not a final verdict.</div>
+<main class="main">
+{% for msg in get_flashed_messages() %}<div class="flash" role="status">{{ msg }}</div>{% endfor %}
+{% block body %}{% endblock %}
+</main>
+<div class="foot">Student research prototype. No account needed. Your history stays in this browser only.</div>
+<script>
+var KEY = "scamChecker.history.v1";
+function loadHistory(){try{return JSON.parse(localStorage.getItem(KEY)) || [];}catch(e){return [];}}
+function saveHistory(list){try{localStorage.setItem(KEY, JSON.stringify(list.slice(0, 100)));}catch(e){}}
+function pillFor(item){
+  var s = document.createElement("span");
+  s.className = "pill" + (item.fraud ? " bad" : "");
+  s.textContent = item.label;
+  return s;
+}
+// Save a fresh result (check page).
+(function(){
+  var el = document.getElementById("record");
+  if(!el) return;
+  var rec; try{rec = JSON.parse(el.textContent);}catch(e){return;}
+  rec.when = new Date().toLocaleString();
+  var list = loadHistory();
+  var top = list[0];
+  if(top && top.kind === rec.kind && top.summary === rec.summary && top.label === rec.label && top.when === rec.when) return;
+  list.unshift(rec);
+  saveHistory(list);
+})();
+// Recent checks (home page).
+(function(){
+  var box = document.getElementById("recent");
+  if(!box) return;
+  var list = loadHistory().slice(0, 3);
+  if(!list.length) return;
+  box.textContent = "";
+  list.forEach(function(item){
+    var p = document.createElement("p");
+    p.appendChild(document.createTextNode(item.kind + ": "));
+    p.appendChild(pillFor(item));
+    var w = document.createElement("span"); w.className = "hint"; w.textContent = item.when;
+    p.appendChild(w);
+    box.appendChild(p);
+  });
+})();
+// "Copy my result" button (check page).
+(function(){
+  var b = document.getElementById("copy-result");
+  if(!b) return;
+  var s = document.getElementById("copy-status");
+  function done(msg){ if(s){ s.textContent = msg; setTimeout(function(){ s.textContent = ""; }, 2500); } }
+  b.addEventListener("click", function(){
+    var t = b.getAttribute("data-copy");
+    if(navigator.clipboard && window.isSecureContext){
+      navigator.clipboard.writeText(t).then(function(){ done("Copied!"); }, function(){ done("Could not copy."); });
+    } else {
+      var ta = document.createElement("textarea");
+      ta.value = t; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      try{ document.execCommand("copy"); done("Copied!"); }catch(e){ done("Could not copy."); }
+      document.body.removeChild(ta);
+    }
+  });
+})();
+// Full history page.
+(function(){
+  var body = document.getElementById("hist-body");
+  if(!body) return;
+  var list = loadHistory();
+  var empty = document.getElementById("hist-empty");
+  var wrap = document.getElementById("hist-wrap");
+  function draw(){
+    list = loadHistory();
+    body.textContent = "";
+    if(!list.length){empty.hidden = false; wrap.hidden = true; return;}
+    empty.hidden = true; wrap.hidden = false;
+    list.forEach(function(item){
+      var tr = document.createElement("tr");
+      [item.kind, item.summary].forEach(function(t){
+        var td = document.createElement("td"); td.textContent = t; tr.appendChild(td);
+      });
+      var tdr = document.createElement("td"); tdr.appendChild(pillFor(item)); tr.appendChild(tdr);
+      var tdw = document.createElement("td"); tdw.textContent = item.when; tr.appendChild(tdw);
+      body.appendChild(tr);
+    });
+  }
+  draw();
+  document.getElementById("clear-history").addEventListener("click", function(){
+    if(confirm("Delete all checks saved in this browser?")){
+      try{localStorage.removeItem(KEY);}catch(e){}
+      draw();
+    }
+  });
+})();
+</script>
+</body></html>
+""",
+
+"dashboard.html": r"""{% extends "base.html" %}{% block body %}
+<section class="hero">
+<h1>Check a scholarship, internship or journal before you act.</h1>
+<p>Screen an offer or journal in under a minute, and learn the warning signs that scammers rely on. No sign-up required.</p>
+<a class="btn" href="{{ url_for('check', kind='scholarship') }}">Start a check</a>
+</section>
+
+<h2>Choose what to check</h2>
+<div class="cards">
+{% for k, i in kinds.items() %}
+<div class="card">
+<h2>{{ i.title }}</h2>
+<p>{{ i.blurb }}</p>
+<a class="btn small" href="{{ url_for('check', kind=k) }}">Open checker</a>
+</div>
+{% endfor %}
+</div>
+
+<h2>Learn more</h2>
+<div class="cards">
+<div class="card alert">
+<h2>Warning signs and verification</h2>
+<p>Why scams work on students, what to watch for, and how to verify an offer.</p>
+<a class="btn small" href="{{ url_for('learn') }}">Read the guide</a>
+</div>
+</div>
+
+<div class="card"><h2>Your recent checks</h2>
+<div id="recent"><p class="hint">Nothing yet. Your checks are saved in this browser only.</p></div>
+</div>
+{% endblock %}
+""",
+
+"learn.html": r"""{% extends "base.html" %}{% block body %}
+<h1>{{ title }}</h1>
+<p class="hint">A two-minute read. No research background needed.</p>
+
+{% for heading, text in sections %}
+<div class="card">
+<h2>{{ heading }}</h2>
+<p>{{ text }}</p>
+</div>
+{% endfor %}
+
+<div class="card alert">
+<h2>Red flags to watch for</h2>
+<ul class="flags">
+{% for f in flags %}<li>{{ f }}</li>{% endfor %}
+</ul>
+</div>
+
+<div class="card">
+<h2>How to check an offer properly</h2>
+<p class="hint">Never rely on one source, including this tool.</p>
+<ol class="steps">
+{% for t, d in steps %}<li><strong>{{ t }}.</strong> {{ d }}</li>{% endfor %}
+</ol>
+</div>
+
+<div class="card">
+<h2>Check an offer</h2>
+<p>Have an offer you want to assess? Run it through the checker, then verify it using the steps above.</p>
+<a class="btn" href="{{ url_for('check', kind='scholarship') }}">Open the checker</a>
+</div>
+{% endblock %}
+""",
+
+"check.html": r"""{% extends "base.html" %}{% block body %}
+<h1>Check a {{ kind }}</h1>
+<p class="hint">{{ info.blurb }}</p>
+<div class="card">
+<form method="post">
+{% if kind == 'journal' %}
+<label for="title">Journal name</label>
+<input id="title" name="title" value="{{ form.get('title', '') }}" placeholder="Type or paste the full journal name">
+
+<fieldset>
+<legend>Step 1: Is this journal listed in DOAJ?</legend>
+<label><input type="radio" name="doaj" value="listed" {% if form.get('doaj') == 'listed' %}checked{% endif %}> Listed</label>
+<label><input type="radio" name="doaj" value="not_listed" {% if form.get('doaj') == 'not_listed' %}checked{% endif %}> Not listed</label>
+<label><input type="radio" name="doaj" value="not_checked" {% if not form.get('doaj') or form.get('doaj') == 'not_checked' %}checked{% endif %}> Not checked yet</label>
+<a href="https://doaj.org/" target="_blank" rel="noopener">Search DOAJ</a>
+</fieldset>
+
+<fieldset>
+<legend>Step 2: Is this journal listed in Scopus?</legend>
+<label><input type="radio" name="scopus" value="listed" {% if form.get('scopus') == 'listed' %}checked{% endif %}> Listed</label>
+<label><input type="radio" name="scopus" value="not_listed" {% if form.get('scopus') == 'not_listed' %}checked{% endif %}> Not listed</label>
+<label><input type="radio" name="scopus" value="not_checked" {% if not form.get('scopus') or form.get('scopus') == 'not_checked' %}checked{% endif %}> Not checked yet</label>
+<a href="https://www.scopus.com/sources" target="_blank" rel="noopener">Search Scopus</a>
+</fieldset>
+
+<div class="warn">
+<label><input type="checkbox" name="confirm" value="1" {% if form.get('confirm') %}checked{% endif %}> I searched DOAJ and Scopus and confirmed this status.</label>
+<span class="hint">{{ confirm_note }}</span>
+</div>
+{% else %}
+<label for="text">Post text</label>
+<textarea id="text" name="text" placeholder="Paste the full post or message here">{{ form.get('text', '') }}</textarea>
+{% endif %}
+<p><button class="btn">Check it</button></p>
+</form>
+</div>
+
+{% if blocked %}
+<div class="card warn"><p>{{ blocked_note }}</p></div>
+{% endif %}
+
+{% if result %}
+<div class="card {{ 'result-bad' if result.fraud else 'result-ok' }}" role="status">
+<span class="verdict{% if result.fraud %} v-bad{% endif %}">{{ result.label }}</span>
+<p><strong>Score: {{ result.pct }} out of 100.</strong> Higher means the model finds it more {{ result.noun }}. It is a guide, not a guarantee.</p>
+{% if result.warning %}<div class="notice">{{ result.warning }}</div>{% endif %}
+{% if why and why.lines %}
+<h2>Why this score</h2>
+<ul class="flags">{% for l in why.lines %}<li>{{ l }}</li>{% endfor %}</ul>
+<span class="hint">This shows what the model reacted to. It is not proof that a journal is real or predatory.</span>
+{% elif why and (why.up or why.down) %}
+<h2>Why this score</h2>
+{% if why.up %}
+<span class="hint">Pushed the score up (more suspicious), strongest first:</span>
+<div class="chips">{% for w in why.up %}<span class="chip up">{{ w.word }}</span>{% endfor %}</div>
+{% endif %}
+{% if why.down %}
+<span class="hint">Pulled the score down (more trustworthy), strongest first:</span>
+<div class="chips">{% for w in why.down %}<span class="chip down">{{ w.word }}</span>{% endfor %}</div>
+{% endif %}
+<span class="hint">This shows what the model reacted to. It is not proof that an offer is real or fake.</span>
+{% endif %}
+{% if result.note %}<p class="hint">{{ result.note }}</p>{% endif %}
+{% if result.path %}<p class="hint">{{ result.path }}</p>{% endif %}
+<div class="notice"><strong>Do not rely on one source.</strong> {{ verify_note }} <a href="{{ url_for('learn') }}">See how to verify an offer</a>.</div>
+<button type="button" class="btn ghost small" id="copy-result" data-copy="{{ copy_text }}">Copy my result</button>
+<span class="hint" id="copy-status" role="status" style="display:inline;margin-left:.5rem"></span>
+</div>
+<script id="record" type="application/json">{{ record|tojson }}</script>
+{% endif %}
+{% endblock %}
+""",
+
+"history.html": r"""{% extends "base.html" %}{% block body %}
+<h1>Your history</h1>
+<p class="hint">Saved only in this browser on this device. Nobody else can see it, and clearing your browser data removes it.</p>
+<div class="card">
+<p id="hist-empty" class="hint" hidden>Nothing checked yet.</p>
+<div id="hist-wrap" class="tablewrap" hidden>
+<table>
+<thead><tr><th>Type</th><th>Post or journal</th><th>Result</th><th>When</th></tr></thead>
+<tbody id="hist-body"></tbody>
+</table>
+<p><button id="clear-history" class="btn ghost small" type="button">Clear history</button></p>
+</div>
+</div>
+{% endblock %}
+""",
+}
+
+app.jinja_loader = DictLoader(TEMPLATES)
+
+
+if __name__ == "__main__":
+    # Debug mode is off by default. For local development run:  FLASK_DEBUG=1 python app.py
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
