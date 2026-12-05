@@ -1,8 +1,5 @@
 """
 Fraud Checker - Flask web app (open access, no accounts)
-Loads the saved models from models/ and serves the pages.
-Check history is saved in each visitor's own browser (localStorage), never on the server.
-Local test:  python app.py   then open http://127.0.0.1:5000
 """
 import os
 import re
