@@ -1,5 +1,5 @@
 """
-ACADEMIC IMPERSONATION FRAUD DETECTION - FINAL EVALUATION 
+ACADEMIC IMPERSONATION FRAUDULENT ATTACK OPPORTUNITIES DETECTION - FINAL EVALUATION 
 
 Inputs
   Scholarship and internship: text column 'removed placeholders'
@@ -36,8 +36,6 @@ Metrics
   Precision, recall, F1, TP, TN, FP, FN (CV): pooled over all out-of-fold predictions.
   Held-out: one model, one test set, all values from that single prediction.
   F1 is on a 0-1 scale. Precision and recall are percentages.
-
-Run:  python evaluate_all.py
 """
 import json
 import os
