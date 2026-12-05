@@ -1,5 +1,5 @@
 """
-ACADEMIC IMPERSONATION FRAUDULENT ATTACK OPPORTUNITIES DETECTION - FINAL EVALUATION 
+ACADEMIC IMPERSONATION FRAUD DETECTION - FINAL EVALUATION
 
 Inputs
   Scholarship and internship: text column 'removed placeholders'
@@ -9,14 +9,14 @@ Protocol
   1. Each dataset is split once: DEVELOPMENT (80%) and HELD-OUT (20%).
   2. Every model and feature combination is compared with 10-fold stratified
      cross-validation inside the DEVELOPMENT set.
-  3. The headline is chosen by cross-validated accuracy only.
+  3. The final is chosen by cross-validated accuracy only.
   4. The HELD-OUT set is used once per combination, for the final numbers.
-     It is never used to choose the headline.
+     It is never used to choose the final.
   5. Augmented scholarship posts are used for training only, never for testing.
   6. Paired comparisons use identical folds (corrected resampled t-test,
      Nadeau and Bengio 2003; Wilcoxon signed-rank test).
 
-Headline rules
+final rules
   Scholarship and internship: the grid cell with the highest CV accuracy.
     If cells tie (within 1e-9 on the full-precision accuracy), the tie is resolved
     by (a) no length flag first, then (b) the simpler model: LR, then RF, then NB.
@@ -26,9 +26,9 @@ Headline rules
     chance (section 2.4).
 
 Markers in the tables
-  [headline]           selected cell
-  [not selected]       reported for comparison, not eligible for the headline
-  [same as headline]   predictions identical to the headline on every test item
+  [final]           selected cell
+  [not selected]       reported for comparison, not eligible for the final
+  [same as final]   predictions identical to the final on every test item
   [predicts one class] the model output a single class for every test item
 
 Metrics
@@ -36,6 +36,8 @@ Metrics
   Precision, recall, F1, TP, TN, FP, FN (CV): pooled over all out-of-fold predictions.
   Held-out: one model, one test set, all values from that single prediction.
   F1 is on a 0-1 scale. Precision and recall are percentages.
+
+Run:  python evaluate_all.py
 """
 import json
 import os
@@ -150,11 +152,11 @@ def print_paired(label, r):
 def mark(m, is_head, selectable=True, head_m=None):
     tags = []
     if is_head:
-        tags.append("headline")
+        tags.append("final")
     elif not selectable:
         tags.append("not selected")
     if head_m is not None and not is_head and np.array_equal(m["pred"], head_m["pred"]):
-        tags.append("same as headline")
+        tags.append("same as final")
     if len(np.unique(m["pred"])) == 1:
         tags.append("predicts one class")
     return f"  [{'; '.join(tags)}]" if tags else ""
@@ -407,7 +409,7 @@ def run_scholarship(S, y):
           f"original {len(orig)}, augmented {len(aug)} (training only) | "
           f"development {len(dev)}, held-out {len(hold)}")
 
-    heading("1.1  Grid: 10-fold cross-validation (development set) and headline")
+    heading("1.1  Grid: 10-fold cross-validation (development set) and final")
     cv = {k: evaluate_cv(S, y, folds, scholarship_builder(k), extra=aug) for k in cells}
     head, tied, best = pick_scholarship(cells, cv)
     rows = [(f"{m} | {f}" + mark(cv[(m, f)], (m, f) == head, True, cv[head]), cv[(m, f)])
@@ -415,8 +417,8 @@ def run_scholarship(S, y):
     metrics_table(rows, "Accuracy (CV)")
     print()
     report_tie(tied, best, "no length flag first, then the simpler model (LR before RF before NB)")
-    print(f"  Headline: {head[0]} | {head[1]} ({cv[head]['acc']:.2f}%)")
-    print("  Paired comparisons, headline vs each other cell (same folds):")
+    print(f"  final: {head[0]} | {head[1]} ({cv[head]['acc']:.2f}%)")
+    print("  Paired comparisons, final vs each other cell (same folds):")
     for k in cells:
         if k != head:
             print_paired(f"{head[0]} | {head[1]} vs {k[0]} | {k[1]}", paired(cv[head], cv[k]))
@@ -434,7 +436,7 @@ def run_scholarship(S, y):
               f"words + length {cv[(m, 'words + length')]['acc']:.2f}% | adding length to words "
               f"{cv[(m, 'words + length')]['acc'] - w:+.2f} points")
 
-    heading("1.4  Augmentation (headline model)")
+    heading("1.4  Augmentation (final model)")
     no_aug = evaluate_cv(S, y, folds, scholarship_builder(head), extra=None)
     spread = max(no_aug["acc_sd"], cv[head]["acc_sd"])
     closest_orig = closest_similarity(S["text"].to_numpy(), aug, orig)
@@ -467,7 +469,7 @@ def run_scholarship(S, y):
         print("\n  Word weights on matched pairs (LR):")
         print_weights(pipe_m, "LR", "fraud", "genuine")
 
-    heading("1.6  Split sensitivity (headline, three random splits)")
+    heading("1.6  Split sensitivity (final, three random splits)")
     seed_acc = [evaluate_cv(S, y, cv_folds(dev, y, sd), scholarship_builder(head), extra=aug)["acc"]
                 for sd in SEEDS_TO_CHECK]
     print(f"  {head[0]} | {head[1]}: " + ", ".join(f"{a:.2f}%" for a in seed_acc)
@@ -497,7 +499,7 @@ def run_scholarship(S, y):
         print(f"  Near-copies, {label}: {len(texts)} posts, pairs {near[label][0]}, "
               f"average similarity {near[label][1]:.3f}")
 
-    heading("1.8  Headline accuracy by sub-category (development, CV)")
+    heading("1.8  final accuracy by sub-category (development, CV)")
     pred_full = np.full(len(y), -1)
     pred_full[cv[head]["pos"]] = cv[head]["pred"]
     tbl = pd.DataFrame({"group": S["sub"].to_numpy()[dev],
@@ -511,7 +513,7 @@ def run_scholarship(S, y):
 
     heading("1.9  Feature weights (trained on development plus augmented posts)")
     for k in cells:
-        print(f"  {k[0]} | {k[1]}" + ("  [headline]" if k == head else ""))
+        print(f"  {k[0]} | {k[1]}" + ("  [final]" if k == head else ""))
         print_weights(ho[k]["pipe"], k[0], "fraud", "genuine")
         print()
 
@@ -564,22 +566,22 @@ def run_journals(J, y, issn_col):
     print(f"  Journals {len(y)} (genuine {int((y == 0).sum())}, predatory {int((y == 1).sum())}) | "
           f"development {len(dev)}, held-out {len(hold)} | ISSN column '{issn_col}'")
 
-    heading("2.1  Grid: 10-fold cross-validation (development set) and headline")
+    heading("2.1  Grid: 10-fold cross-validation (development set) and final")
     cv = {k: evaluate_cv(J, y, folds, journal_builder(k)) for k in cells}
     head, tied, best = pick_journal(cv)
     rows = [(f"{m} | {f}" + mark(cv[(m, f)], (m, f) == head, (m, f) in JRN_ELIGIBLE, cv[head]),
              cv[(m, f)]) for m, f in cells]
     metrics_table(rows, "Accuracy (CV)")
     print()
-    print("  Eligible for the headline: LR and RF with title + listings.")
+    print("  Eligible for the final: LR and RF with title + listings.")
     print("  Other cells are reported for comparison and are not selected.")
     report_tie(tied, best, "the simpler model (LR before RF)")
-    print(f"  Headline: {head[0]} | {head[1]} ({cv[head]['acc']:.2f}%)")
+    print(f"  final: {head[0]} | {head[1]} ({cv[head]['acc']:.2f}%)")
     lo = cv[("LR", "listings only")]
     if np.array_equal(lo["pred"], cv[head]["pred"]):
-        print("  LR | listings only gives identical predictions on every fold, so the headline's "
+        print("  LR | listings only gives identical predictions on every fold, so the final's "
               "accuracy comes from the listing flags.")
-    print("  Paired comparisons, headline vs each other cell (same folds):")
+    print("  Paired comparisons, final vs each other cell (same folds):")
     for k in cells:
         if k != head:
             print_paired(f"{head[0]} | {head[1]} vs {k[0]} | {k[1]}", paired(cv[head], cv[k]))
@@ -598,7 +600,7 @@ def run_journals(J, y, issn_col):
               f"title + listings {cv[(m, 'title + listings')]['acc']:.2f}% | adding title to listings "
               f"{cv[(m, 'title + listings')]['acc'] - fl:+.2f} points")
 
-    heading("2.4  Naive Bayes on listings: diagnostic (excluded from headline)")
+    heading("2.4  Naive Bayes on listings: diagnostic (excluded from final)")
     pattern = np.select(
         [(J["doaj"] == 1) & (J["scopus"] == 1), J["doaj"] == 1, J["scopus"] == 1],
         ["both", "DOAJ only", "Scopus only"], default="neither")
@@ -650,7 +652,7 @@ def run_journals(J, y, issn_col):
     print(f"  Genuine journals unlisted: {int(((~indexed) & (y == 0)).sum())} "
           f"(development {int(((~indexed) & (y == 0))[dev].sum())}, held-out {unl_hold})")
 
-    heading("2.7  Split sensitivity (headline, three random splits)")
+    heading("2.7  Split sensitivity (final, three random splits)")
     seed_acc = [evaluate_cv(J, y, cv_folds(dev, y, sd), journal_builder(head))["acc"]
                 for sd in SEEDS_TO_CHECK]
     print(f"  {head[0]} | {head[1]}: " + ", ".join(f"{a:.2f}%" for a in seed_acc)
@@ -658,7 +660,7 @@ def run_journals(J, y, issn_col):
 
     heading("2.8  Feature weights (trained on development set)")
     for k in cells:
-        print(f"  {k[0]} | {k[1]}" + ("  [headline]" if k == head else ""))
+        print(f"  {k[0]} | {k[1]}" + ("  [final]" if k == head else ""))
         print_weights(ho[k]["pipe"], k[0], "predatory", "genuine")
         print()
 
@@ -675,7 +677,7 @@ def save_model(pipe, name, meta):
         json.dump(meta, f, indent=2)
 
 
-def save_headlines(sch, jrn):
+def save_finals(sch, jrn):
     h_s = sch["head"]
     m_s = sch["ho"][h_s]
     save_model(m_s["pipe"], "scholarship", {
@@ -737,7 +739,7 @@ def summary_tables(sch, jrn):
     heading("Held-out (tested once per model)")
     metrics_table(ho_rows, "Accuracy (held-out)")
 
-    heading("Headline models")
+    heading("final models")
     print(f"  Scholarship: {h_s[0]} | {h_s[1]}")
     print(f"    CV accuracy {sch['cv'][h_s]['acc']:.2f} ±{sch['cv'][h_s]['acc_sd']:.2f} | "
           f"held-out accuracy {sch['ho'][h_s]['acc']:.2f}% | held-out F1 {sch['ho'][h_s]['f1']:.4f}")
@@ -751,8 +753,8 @@ def summary_tables(sch, jrn):
           f"{sch['flipped']} of {sch['n_hold']}")
     print(f"  Weakest scholarship sub-category: {sch['weakest']}")
     print("  Near-copy pairs: " + ", ".join(f"{k} {v[0]}" for k, v in sch["near"].items()))
-    print(f"  Seed spread, scholarship headline: ±{np.std(sch['seed_acc']):.2f} | "
-          f"journal headline: ±{np.std(jrn['seed_acc']):.2f}")
+    print(f"  Seed spread, scholarship final: ±{np.std(sch['seed_acc']):.2f} | "
+          f"journal final: ±{np.std(jrn['seed_acc']):.2f}")
     print(f"  Naive Bayes on listings: CV accuracy {jrn['cv'][('NB', 'listings only')]['acc']:.2f}% "
           "(below chance, not selected)")
 
@@ -779,7 +781,7 @@ def final_comparison(sch, jrn):
     print("\n  Held-out (tested once):")
     compact_table([(f"{k[0]} | {k[1]}" + mark(jrn["ho"][k], k == hj, k in JRN_ELIGIBLE, jrn["ho"][hj]),
                     jrn["ho"][k]) for k in j_cells], "Accuracy (held-out)")
-    print("\n  Naive Bayes is shown for completeness. It is not eligible for the journal headline,")
+    print("\n  Naive Bayes is shown for completeness. It is not eligible for the journal final,")
     print("  because on listing flags alone it scores below chance (section 2.4).")
 
 
@@ -814,7 +816,7 @@ def main():
     sch = run_scholarship(S, y_s)
     J, y_j, issn_col = load_journal()
     jrn = run_journals(J, y_j, issn_col)
-    save_headlines(sch, jrn)
+    save_finals(sch, jrn)
     summary_tables(sch, jrn)
     final_comparison(sch, jrn)
     final_summary(sch, jrn)
