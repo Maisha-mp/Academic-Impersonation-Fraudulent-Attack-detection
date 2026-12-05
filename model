@@ -1,4 +1,13 @@
-Three Different ML models are used:
-1. LR (Logistic Regression)
-2. NB (Naive Bayes)
-3. RF (Random Forest)
+The three models were utilized: 
+1. Logistic Regression (LR): The baseline and the interpretable model. A maximum 
+of 1000 iterations, fixed random seed at 42 so that the data split and results can 
+be exactly reproduced.  
+
+2. Random Forest (RF): 100 trees with a maximum depth of 20 for scholarship and 
+internship classifier and 200 trees for journal classifier with random seed 42.  
+
+3. Naive Bayes (NB): Multinomial Naive Bayes was used. For the length flag, the 0/1 
+passed without any scaling because NB requires non-negative inputs. 
+
+Here each classifier is a single Scikit-learn pipeline so that vectorization and feature 
+encoding are fitted only on training data.  
