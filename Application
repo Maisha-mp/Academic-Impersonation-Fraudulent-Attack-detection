@@ -1,6 +1,7 @@
 """
 Fraud Checker - Flask web app (open access, no accounts)
 """
+
 import os
 import re
 
@@ -15,7 +16,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 CHECK_KINDS = ("scholarship", "internship", "journal")
 
-# Saved headline models (produced by evaluate_all.py).
+# Saved final models (produced by evaluate_all.py).
 SCH_MODEL = joblib.load(os.path.join(MODEL_DIR, "scholarship_model.pkl"))   # words only
 JRN_MODEL = joblib.load(os.path.join(MODEL_DIR, "journal_model.pkl"))       # title + DOAJ + Scopus
 
