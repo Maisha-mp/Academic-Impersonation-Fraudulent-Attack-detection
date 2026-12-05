@@ -16,9 +16,39 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 CHECK_KINDS = ("scholarship", "internship", "journal")
 
+
+def _patch_tree(obj, seen):
+    """Walk every nested estimator in a saved model and add the attributes that the
+    installed scikit-learn expects but an older pickle may lack."""
+    if obj is None or id(obj) in seen:
+        return
+    seen.add(id(obj))
+    try:
+        if hasattr(obj, "coef_") and not hasattr(obj, "multi_class"):
+            obj.multi_class = "auto"
+    except Exception:
+        pass
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            _patch_tree(item, seen)
+    elif isinstance(obj, dict):
+        for item in obj.values():
+            _patch_tree(item, seen)
+    elif hasattr(obj, "__dict__"):
+        for item in list(vars(obj).values()):
+            _patch_tree(item, seen)
+
+
+def load_model(path):
+    """Load a saved model and patch it for the installed scikit-learn version."""
+    model = joblib.load(path)
+    _patch_tree(model, set())
+    return model
+
+
 # Saved final models (produced by evaluate_all.py).
-SCH_MODEL = joblib.load(os.path.join(MODEL_DIR, "scholarship_model.pkl"))   # words only
-JRN_MODEL = joblib.load(os.path.join(MODEL_DIR, "journal_model.pkl"))       # title + DOAJ + Scopus
+SCH_MODEL = load_model(os.path.join(MODEL_DIR, "scholarship_internship_model.pkl"))   # words only
+JRN_MODEL = load_model(os.path.join(MODEL_DIR, "journal_model.pkl"))       # name + DOAJ + Scopus
 
 # ---------------------------------------------------------------------------
 # Content for the Learn page
