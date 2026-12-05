@@ -1,43 +1,7 @@
 """
 ACADEMIC IMPERSONATION FRAUD DETECTION - FINAL EVALUATION
 
-Inputs
-  Scholarship and internship: text column 'removed placeholders'
-  Journals: 'name', 'DOAJ', 'Scopus Indexed'
 
-Protocol
-  1. Each dataset is split once: DEVELOPMENT (80%) and HELD-OUT (20%).
-  2. Every model and feature combination is compared with 10-fold stratified
-     cross-validation inside the DEVELOPMENT set.
-  3. The final is chosen by cross-validated accuracy only.
-  4. The HELD-OUT set is used once per combination, for the final numbers.
-     It is never used to choose the final.
-  5. Augmented scholarship posts are used for training only, never for testing.
-  6. Paired comparisons use identical folds (corrected resampled t-test,
-     Nadeau and Bengio 2003; Wilcoxon signed-rank test).
-
-final rules
-  Scholarship and internship: the grid cell with the highest CV accuracy.
-    If cells tie (within 1e-9 on the full-precision accuracy), the tie is resolved
-    by (a) no length flag first, then (b) the simpler model: LR, then RF, then NB.
-  Journals: the higher CV accuracy of LR and RF with title + listings. These are the
-    only eligible journal cells. Other journal cells are reported for comparison and
-    are not selected. Naive Bayes is excluded because its listing-only result is below
-    chance (section 2.4).
-
-Markers in the tables
-  [final]           selected cell
-  [not selected]       reported for comparison, not eligible for the final
-  [same as final]   predictions identical to the final on every test item
-  [predicts one class] the model output a single class for every test item
-
-Metrics
-  Accuracy (CV): mean ± SD across the 10 folds.
-  Precision, recall, F1, TP, TN, FP, FN (CV): pooled over all out-of-fold predictions.
-  Held-out: one model, one test set, all values from that single prediction.
-  F1 is on a 0-1 scale. Precision and recall are percentages.
-
-Run:  python evaluate_all.py
 """
 import json
 import os
@@ -680,7 +644,7 @@ def save_model(pipe, name, meta):
 def save_finals(sch, jrn):
     h_s = sch["head"]
     m_s = sch["ho"][h_s]
-    save_model(m_s["pipe"], "scholarship", {
+    save_model(m_s["pipe"], "scholarship_internship", {
         "classifier": "scholarship and internship",
         "model": h_s[0],
         "features": h_s[1],
@@ -820,7 +784,7 @@ def main():
     summary_tables(sch, jrn)
     final_comparison(sch, jrn)
     final_summary(sch, jrn)
-    print(f"\n  Saved: {SAVE_DIR}/scholarship_model.pkl and {SAVE_DIR}/journal_model.pkl")
+    print(f"\n  Saved: {SAVE_DIR}/scholarship_internship_model.pkl and {SAVE_DIR}/journal_model.pkl")
 
 
 if __name__ == "__main__":
